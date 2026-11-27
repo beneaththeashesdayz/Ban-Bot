@@ -9,8 +9,8 @@ import {
   Events,
 } from "discord.js";
 import { IDS } from "./config.js";
-import { getBan, setBan, deleteBan } from "./store.js";
-import { createForumPost, fetchTranscript, formatTranscript, transcriptSnippet } from "./forum.js";
+import { getBan, setBan, deleteBan, listBans } from "./store.js";
+import { createForumPost, buildInfractionLog, purgeChannel, fetchTranscript, formatTranscript, transcriptSnippet } from "./forum.js";
 
 const client = new Client({
   intents: [
@@ -28,6 +28,7 @@ const commands = [
     .setDescription("Strip roles and restrict a member to the appeal channel")
     .addUserOption((o) => o.setName("member").setDescription("Member to dban").setRequired(true))
     .addStringOption((o) => o.setName("reason").setDescription("Reason for the ban").setRequired(true).setMaxLength(1000))
+    .addStringOption((o) => o.setName("steam_id").setDescription("Steam64 ID (optional)").setRequired(false))
     .setDefaultMemberPermissions(PermissionFlagsBits.BanMembers)
     .setDMPermission(false),
   new SlashCommandBuilder()
@@ -42,6 +43,7 @@ const commands = [
     .setDescription("Permanently ban a member from the server")
     .addUserOption((o) => o.setName("member").setDescription("Member to permaban").setRequired(true))
     .addStringOption((o) => o.setName("reason").setDescription("Reason for the ban").setRequired(true).setMaxLength(1000))
+    .addStringOption((o) => o.setName("steam_id").setDescription("Steam64 ID (optional)").setRequired(false))
     .setDefaultMemberPermissions(PermissionFlagsBits.BanMembers)
     .setDMPermission(false),
   new SlashCommandBuilder()
@@ -64,27 +66,13 @@ function checkHierarchy(i, target) {
   return null;
 }
 
-function makeVars(o) {
-  return {
-    type: o.type,
-    member: `<@${o.user.id}> (${o.user.username})`,
-    member_id: o.user.id,
-    reason: o.reason,
-    banned_by: `<@${o.bannedById}>`,
-    ban_date: ts(o.bannedAt),
-    unban_reason: o.unbanReason ?? "N/A",
-    unbanned_by: o.unbannedById ? `<@${o.unbannedById}>` : "N/A",
-    unban_date: o.unbannedAt ? ts(o.unbannedAt) : "N/A",
-    appeal_log: o.appealLog,
-  };
-}
-
 /* ---------- /dban ---------- */
 async function handleDban(i) {
   await i.deferReply({ flags: MessageFlags.Ephemeral });
   const { guild } = i;
   const target = i.options.getMember("member");
   const reason = i.options.getString("reason", true);
+  const steamId = i.options.getString("steam_id");
 
   if (!target) return i.editReply("That user isn't in this server.");
   if (target.user.bot) return i.editReply("I won't dban a bot.");
@@ -110,6 +98,7 @@ async function handleDban(i) {
     reason,
     bannedById: i.user.id,
     bannedAt,
+    steamId,
     appealMessageId: null,
     forumThreadId: null,
   });
@@ -145,16 +134,18 @@ async function handleDban(i) {
 
   let forumLine = "";
   try {
-    const vars = makeVars({
-      type: "Ban",
+    const content = buildInfractionLog({
       user: target.user,
+      displayName: target.displayName,
+      steamId,
       reason,
-      bannedById: i.user.id,
       bannedAt,
-      unbanReason: "N/A (not unbanned yet)",
+      punishment: "Temp Ban (dban - pending appeal)",
+      issuedById: i.user.id,
       appealLog: "N/A (ban just issued - see the appeal channel)",
+      status: "Under Appeal",
     });
-    const thread = await createForumPost(client, vars, `Ban - ${target.user.username} (${target.id})`, null);
+    const thread = await createForumPost(client, { title: `Temp-Ban | ${target.user.username}`, tag: "Temp-Ban", content });
     record.forumThreadId = thread.id;
     forumLine = `\nForum post: ${linkTo(guild, thread.id)}`;
   } catch (err) {
@@ -202,23 +193,51 @@ async function handleDunban(i) {
 
   const unbannedAt = Date.now();
   let forumLine = "";
+  let forumOk = false;
   try {
-    const vars = makeVars({
-      type: "Unban",
+    const content = buildInfractionLog({
       user: target.user,
+      displayName: target.displayName,
+      steamId: record?.steamId,
       reason: record?.reason ?? "Unknown (no record found)",
-      bannedById: record?.bannedById ?? i.user.id,
       bannedAt: record?.bannedAt ?? unbannedAt,
-      unbanReason: reason,
+      punishment: "Unban (previously Temp Ban)",
+      issuedById: record?.bannedById ?? i.user.id,
       unbannedById: i.user.id,
+      unbanReason: reason,
       unbannedAt,
       appealLog: transcriptSnippet(transcript),
+      status: "Resolved",
     });
-    const thread = await createForumPost(client, vars, `Unban - ${target.user.username} (${target.id})`, transcript);
+    const thread = await createForumPost(client, {
+      title: `Unban | ${target.user.username}`,
+      tag: "Unban",
+      content,
+      transcript: transcript || null,
+    });
+    forumOk = true;
     forumLine = `\nForum post: ${linkTo(guild, thread.id)}`;
   } catch (err) {
     console.error("Forum post failed:", err);
     forumLine = `\n⚠️ Roles restored, but the forum post failed: ${err.message}`;
+  }
+
+  // Purge the appeal channel - only if the log was saved and nobody else is mid-appeal
+  let purgeLine = "";
+  const othersActive = listBans().filter((id) => id !== target.id).length;
+  if (!forumOk) {
+    purgeLine = "\n⚠️ Appeal channel NOT purged because the forum post failed (so the chat isn't lost).";
+  } else if (othersActive) {
+    purgeLine = `\n⚠️ Appeal channel NOT purged: ${othersActive} other member(s) are still dbanned.`;
+  } else {
+    try {
+      const ch = await guild.channels.fetch(IDS.appealChannel);
+      const n = await purgeChannel(ch);
+      purgeLine = `\n🧹 Purged ${n} message(s) from the appeal channel (pinned messages kept).`;
+    } catch (err) {
+      console.error("Purge failed:", err);
+      purgeLine = `\n⚠️ Couldn't purge the appeal channel: ${err.message} (needs Manage Messages).`;
+    }
   }
 
   deleteBan(target.id);
@@ -227,7 +246,7 @@ async function handleDunban(i) {
     : missing > 0
       ? `\n⚠️ ${missing} previous role(s) couldn't be restored (deleted or above my role).`
       : "";
-  await i.editReply(`✅ <@${target.id}> has been unbanned and their roles restored.${forumLine}${note}`);
+  await i.editReply(`✅ <@${target.id}> has been unbanned and their roles restored.${forumLine}${purgeLine}${note}`);
 }
 
 /* ---------- /permaban ---------- */
@@ -236,6 +255,7 @@ async function handlePermaban(i) {
   const { guild } = i;
   const user = i.options.getUser("member", true);
   const reason = i.options.getString("reason", true);
+  const steamId = i.options.getString("steam_id") ?? getBan(user.id)?.steamId;
   const member = await guild.members.fetch(user.id).catch(() => null);
 
   if (user.id === i.user.id) return i.editReply("You can't permaban yourself.");
@@ -278,16 +298,23 @@ async function handlePermaban(i) {
 
   let forumLine = "";
   try {
-    const vars = makeVars({
-      type: "Permanent Ban",
+    const content = buildInfractionLog({
       user,
+      displayName: member?.displayName ?? user.username,
+      steamId,
       reason,
-      bannedById: i.user.id,
       bannedAt,
-      unbanReason: "N/A (permanent ban)",
+      punishment: "Perm Ban",
+      issuedById: i.user.id,
       appealLog: record ? transcriptSnippet(transcript) : "N/A",
+      status: "Resolved",
     });
-    const thread = await createForumPost(client, vars, `Permaban - ${user.username} (${user.id})`, transcript || null);
+    const thread = await createForumPost(client, {
+      title: `Perm-Ban | ${user.username}`,
+      tag: "Perm-Ban",
+      content,
+      transcript: transcript || null,
+    });
     forumLine = `\nForum post: ${linkTo(guild, thread.id)}`;
   } catch (err) {
     console.error("Forum post failed:", err);

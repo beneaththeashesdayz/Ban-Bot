@@ -1,101 +1,46 @@
 import { AttachmentBuilder, ChannelType } from "discord.js";
 import { IDS } from "./config.js";
 
-/* ---------- Template filling ----------
- * Supports two styles in the template thread's first post:
- *  1) Placeholders:  {{reason}}  {{member}}  {{unban_reason}} ...
- *  2) Labelled lines: "Reason:", "Unbanned By:", "Unban Reason:" ...
- */
-const FIELDS = {
-  type: ["type", "action", "ban type"],
-  member: ["member", "user", "player", "username", "discord member", "banned user"],
-  member_id: ["member id", "user id", "discord id"],
-  reason: ["reason", "ban reason", "reason for ban"],
-  banned_by: ["banned by", "moderator", "staff", "staff member", "issued by"],
-  ban_date: ["date", "ban date", "date banned", "banned on"],
-  unban_reason: ["unban reason", "reason for unban", "unbanned reason"],
-  unbanned_by: ["unbanned by", "unban moderator", "unbanned by staff"],
-  unban_date: ["unban date", "date unbanned", "unbanned on"],
-  appeal_log: ["appeal", "appeal log", "appeal chat", "chat log", "appeal transcript", "conversation", "channel messages"],
-};
+const ts = (ms) => `<t:${Math.floor(ms / 1000)}:F>`;
 
-const norm = (s) => s.toLowerCase().replace(/[^a-z0-9 _]/g, " ").replace(/[_\s]+/g, " ").trim();
-const ALIAS = new Map();
-for (const [key, aliases] of Object.entries(FIELDS)) {
-  ALIAS.set(norm(key), key);
-  aliases.forEach((a) => ALIAS.set(norm(a), key));
-}
-
-const TOKEN = /\{\{\s*([^{}]+?)\s*\}\}|\{\s*([^{}]+?)\s*\}/g;
-
-function fillText(text, vars) {
-  let replaced = false;
-  let out = text.replace(TOKEN, (m, a, b) => {
-    const key = ALIAS.get(norm(a ?? b));
-    if (!key) return m;
-    replaced = true;
-    return vars[key];
-  });
-  if (replaced) return { text: out, matched: true };
-
-  let matched = false;
-  out = text
-    .split("\n")
-    .map((line) => {
-      const idx = line.indexOf(":");
-      if (idx < 1 || idx > 40) return line;
-      const key = ALIAS.get(norm(line.slice(0, idx)));
-      if (!key) return line;
-      matched = true;
-      const lead = line.slice(idx + 1).match(/^[\s*_]*/)[0];
-      return line.slice(0, idx + 1) + (lead.includes(" ") ? lead : lead + " ") + vars[key];
-    })
-    .join("\n");
-  return { text: out, matched };
-}
-
-function fillEmbed(embed, vars) {
-  let matched = false;
-  const e = { ...embed };
-  for (const f of ["title", "description"]) {
-    if (e[f]) {
-      const r = fillText(e[f], vars);
-      e[f] = r.text;
-      matched ||= r.matched;
-    }
+/* ---------- Template 1: Player Infraction Log ---------- */
+export function buildInfractionLog(o) {
+  const lines = [
+    "**Player Information:**",
+    `- In-Game Name: ${o.displayName ?? "N/A"}`,
+    `- Discord Name: ${o.user.username} (<@${o.user.id}>)`,
+    `- Steam ID: ${o.steamId || "Not provided"}`,
+    "",
+    "**Violation Details:**",
+    `- Rule Broken: ${o.reason.slice(0, 150)}`,
+    `- Date & Time: ${ts(o.bannedAt)}`,
+    "- Location: Discord",
+    `- Description: ${o.reason}`,
+    "",
+    "**Action Taken:**",
+    `- Punishment: ${o.punishment}`,
+    `- Issued By: <@${o.issuedById}>`,
+    "- Offense Number: N/A",
+  ];
+  if (o.unbannedById) {
+    lines.push(
+      `- Unbanned By: <@${o.unbannedById}>`,
+      `- Unban Reason: ${o.unbanReason}`,
+      `- Unban Date & Time: ${ts(o.unbannedAt)}`
+    );
   }
-  if (e.description) e.description = e.description.slice(0, 4096);
-  if (e.fields) {
-    e.fields = e.fields.map((f) => {
-      const r = fillText(f.value, vars);
-      let value = r.text;
-      matched ||= r.matched;
-      if (!r.matched) {
-        const key = ALIAS.get(norm(f.name));
-        if (key) {
-          value = vars[key];
-          matched = true;
-        }
-      }
-      return { ...f, name: fillText(f.name, vars).text.slice(0, 256), value: value.slice(0, 1024) || "\u200b" };
-    });
-  }
-  return { embed: e, matched };
-}
-
-function fallbackBlock(v) {
-  return [
-    `**Type:** ${v.type}`,
-    `**Member:** ${v.member}`,
-    `**Member ID:** ${v.member_id}`,
-    `**Reason:** ${v.reason}`,
-    `**Banned By:** ${v.banned_by}`,
-    `**Ban Date:** ${v.ban_date}`,
-    `**Unban Reason:** ${v.unban_reason}`,
-    `**Unbanned By:** ${v.unbanned_by}`,
-    `**Unban Date:** ${v.unban_date}`,
-    `**Appeal Chat:** ${v.appeal_log}`,
-  ].join("\n");
+  lines.push(
+    "",
+    "**Evidence:**",
+    `- Appeal Chat (Discord): ${o.appealLog}`,
+    "- Server Logs: N/A",
+    "",
+    "**Additional Notes:**",
+    o.notes ?? "N/A",
+    "",
+    `**Status:** ${o.status}`
+  );
+  return lines.join("\n");
 }
 
 function chunk(text, size = 1900) {
@@ -141,57 +86,51 @@ export function formatTranscript(msgs) {
 export function transcriptSnippet(transcript, max = 700) {
   if (!transcript) return "No messages were sent in the appeal channel.";
   const safe = transcript.replace(/```/g, "'''");
-  const body = safe.length > max ? safe.slice(0, max) + "\n... (full transcript attached)" : safe;
+  const body = safe.length > max ? safe.slice(0, max) + "\n... (full transcript attached)" : safe + "\n(full transcript attached)";
   return "\n```\n" + body + "\n```";
 }
 
+/* ---------- Purge the appeal channel (skips pinned messages) ---------- */
+export async function purgeChannel(channel) {
+  let deleted = 0;
+  const cutoff = Date.now() - 13.5 * 24 * 60 * 60 * 1000; // bulkDelete only works on < 14 day old messages
+  for (;;) {
+    const batch = await channel.messages.fetch({ limit: 100 });
+    const msgs = [...batch.values()].filter((m) => !m.pinned);
+    if (!msgs.length) break;
+    let progress = 0;
+    const young = msgs.filter((m) => m.createdTimestamp > cutoff);
+    const old = msgs.filter((m) => m.createdTimestamp <= cutoff);
+    if (young.length > 1) progress += (await channel.bulkDelete(young, true)).size;
+    else if (young.length === 1) {
+      await young[0].delete().then(() => progress++).catch(() => {});
+    }
+    for (const m of old) await m.delete().then(() => progress++).catch(() => {});
+    deleted += progress;
+    if (!progress) break;
+  }
+  return deleted;
+}
+
 /* ---------- Create the forum post ---------- */
-export async function createForumPost(client, vars, title, transcript) {
+export async function createForumPost(client, { title, tag, content, transcript }) {
   const forum = await client.channels.fetch(IDS.forum);
   if (!forum || forum.type !== ChannelType.GuildForum) {
     throw new Error("The configured forum channel is not a forum channel.");
   }
 
-  let content = "";
-  let embeds = [];
-  let matched = false;
-  let tagIds = [];
+  const found = forum.availableTags.find((t) => t.name.toLowerCase() === tag.toLowerCase());
+  let appliedTags = found ? [found.id] : [];
+  if (!appliedTags.length && forum.requireTag && forum.availableTags.length) appliedTags = [forum.availableTags[0].id];
 
-  try {
-    const tpl = await client.channels.fetch(IDS.templateThread);
-    const starter = await tpl.fetchStarterMessage();
-    if (starter) {
-      const r = fillText(starter.content ?? "", vars);
-      content = r.text;
-      matched ||= r.matched;
-      for (const emb of starter.embeds) {
-        const er = fillEmbed(emb.toJSON(), vars);
-        embeds.push(er.embed);
-        matched ||= er.matched;
-      }
-    }
-    tagIds = (tpl.appliedTags ?? []).filter((id) => forum.availableTags.some((t) => t.id === id));
-  } catch (err) {
-    console.warn("Could not read template thread, using default layout:", err.message);
-  }
-
-  if (!matched) content = (content ? content + "\n\n" : "") + fallbackBlock(vars);
-  if (forum.requireTag && !tagIds.length && forum.availableTags.length) tagIds = [forum.availableTags[0].id];
-
-  const [first = "", ...rest] = chunk(content);
+  const [first, ...rest] = chunk(content);
   const files = transcript ? [new AttachmentBuilder(Buffer.from(transcript, "utf8"), { name: "appeal-transcript.txt" })] : [];
 
   const thread = await forum.threads.create({
     name: title.slice(0, 100),
-    appliedTags: tagIds,
-    message: {
-      content: first || undefined,
-      embeds: embeds.slice(0, 10),
-      files,
-      allowedMentions: { parse: [] },
-    },
+    appliedTags,
+    message: { content: first, files, allowedMentions: { parse: [] } },
   });
-
   for (const c of rest) await thread.send({ content: c, allowedMentions: { parse: [] } });
   return thread;
 }

@@ -27,3 +27,5 @@ export function deleteBan(userId) {
   delete data[userId];
   save();
 }
+
+export const listBans = () => Object.keys(data);
